@@ -1,0 +1,4 @@
+event-relay-go main
+x12-edi-validator main
+inventory-reconciler main
+quality-event-tracker main

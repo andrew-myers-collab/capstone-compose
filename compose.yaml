@@ -1,0 +1,32 @@
+# No service publishes a port. The services talk on the default compose network.
+services:
+  relay:
+    build:
+      context: .
+      dockerfile: docker/relay.Dockerfile
+    command: ["relay", "-addr", ":8080", "-data", "/data", "-target", "receiver=http://receiver:9001/events"]
+
+  receiver:
+    build:
+      context: .
+      dockerfile: docker/scenario.Dockerfile
+    image: capstone-scenario:local
+    command: ["python", "-m", "capstone.receiver"]
+    environment:
+      OUT_DIR: /out
+    volumes:
+      - ./out:/out
+
+  scenario:
+    build:
+      context: .
+      dockerfile: docker/scenario.Dockerfile
+    image: capstone-scenario:local
+    command: ["python", "-m", "capstone.scenario"]
+    depends_on: [relay, receiver]
+    environment:
+      RELAY_URL: http://relay:8080
+      RECEIVER_URL: http://receiver:9001
+      OUT_DIR: /out
+    volumes:
+      - ./out:/out
