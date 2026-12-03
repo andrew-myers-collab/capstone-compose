@@ -154,8 +154,15 @@ class CheckerTests(unittest.TestCase):
         self.assertFalse(sc.check_findings(data)[0])
 
     def test_overdue_parse(self):
-        text = "ID       STATUS   DUE\nNC-0001  OVERDUE  2026-04-01\nNC-0002  OVERDUE  x\nNC-0003  ok  x\n"
-        self.assertEqual(sc.overdue_nc(text), ["NC-0001", "NC-0002"])
+        text = ("OVERDUE (3)\n"
+                "  NC-0001    medium  REVIEW          due 2026-04-16   15 days late   Ops Lead\n"
+                "  NC-0002    medium  REVIEW          due 2026-04-16   15 days late   Ops Lead\n"
+                "  NC-0003    medium  REVIEW          due 2026-04-16   15 days late   Ops Lead\n"
+                "DUE SOON within 14 days (0)\n"
+                "  (none)\n")
+        self.assertEqual(sc.overdue_nc(text), ["NC-0001", "NC-0002", "NC-0003"])
+        later = "OVERDUE (1)\n  NC-0001  x\nDUE SOON within 14 days (1)\n  NC-0002  y\n"
+        self.assertEqual(sc.overdue_nc(later), ["NC-0001"])
         js = json.dumps({"items": [{"id": "NC-0001", "state": "OVERDUE"}, {"id": "NC-0002", "state": "DUE"}]})
         self.assertEqual(sc.overdue_nc(js), ["NC-0001"])
 

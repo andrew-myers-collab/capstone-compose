@@ -366,7 +366,15 @@ def overdue_nc(text):
                     walk(v)
         walk(data)
         return list(dict.fromkeys(ids))
-    return nc_ids("\n".join(l for l in text.splitlines() if "OVERDUE" in l.upper()))
+    # Text: count NC lines under the "OVERDUE (n)" heading; a non-indented line starts a new section.
+    section = []
+    inside = False
+    for line in text.splitlines():
+        if line.strip() and not line[0].isspace():
+            inside = line.strip().upper().startswith("OVERDUE")
+        elif inside:
+            section.append(line)
+    return nc_ids("\n".join(section))
 
 
 def s8_quality(ctx):
