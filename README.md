@@ -1,5 +1,7 @@
 # capstone-compose
 
+[![ci](https://github.com/andrew-myers-collab/capstone-compose/actions/workflows/ci.yml/badge.svg)](https://github.com/andrew-myers-collab/capstone-compose/actions/workflows/ci.yml)
+
 ## Problem
 Four small tools each solve one warehouse problem: `event-relay-go` (reliable event delivery), `x12-edi-validator` (EDI checks), `inventory-reconciler` (WMS vs ERP stock), and `quality-event-tracker` (nonconformance records). Alone, a visitor cannot see them work as one system. This repository runs them together with one compose file and one scripted scenario that checks every hand-off, from a rejected EDI file to an overdue quality record.
 
@@ -41,7 +43,20 @@ Exit code 0 means all nine steps passed. Results go to `out/scenario-report.json
 | S9 | Overdue | On 2026-05-01, `overdue` exits 1 and lists the three NC records |
 
 ## Sample output
-Pending first CI run. This section will hold output copied from a real GitHub Actions log.
+Output of the `scenario` container, copied from the GitHub Actions log of 2026-12-03 (workflow run 47085977396):
+
+```
+S1 PASS EDI gate good rc=0 bad rc=1 rules=['ENV005', 'QTY001', 'QTY002', 'SEG002']
+S2 PASS Ingest first20=[202] repeat=200 duplicate=True
+S3 PASS Delivery 0 pending
+S4 PASS Retry proof retried ok
+S5 PASS Dead letter dead=1 keys=['CAP-0020']
+S6 PASS Exactly-once at receiver 19 keys once
+S7 PASS Reconcile rc=1 REC001=1 REC003_UNEXPLAINED=1 other_high_medium=0
+S8 PASS Quality records nc=3 ids=['NC-0001', 'NC-0002', 'NC-0003'] check rc=0
+S9 PASS Overdue rc=1 overdue_nc=['NC-0001', 'NC-0002', 'NC-0003']
+scenario: 9/9 passed
+```
 
 ## Unit tests
 The scenario logic and the receiver have pure-Python tests that never call Docker or the network:
