@@ -84,7 +84,15 @@ class StockTests(unittest.TestCase):
         path = os.path.join(tempfile.mkdtemp(), "s.csv")
         sc.write_csv(path, sc.STOCK_HEADER, self.rows)
         with open(path, encoding="utf-8") as f:
-            self.assertEqual(f.readline().strip(), sc.STOCK_HEADER)
+            self.assertEqual(f.readline().strip(), "sku,warehouse,lot,qty,uom,as_of")
+        erp = sc.to_erp_rows(sc.plant_erp_defects(self.rows))
+        sc.write_csv(path, sc.ERP_STOCK_HEADER, erp)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.readline().strip(), "item,warehouse,lot,qty,uom,as_of")
+            self.assertTrue(f.readline().startswith("DEMO-100"))
+        self.assertEqual(sc.WMS_ADJ_HEADER, "adj_id,sku,warehouse,lot,qty_delta,uom,reason,posted_at,ref")
+        self.assertEqual(sc.ERP_ADJ_HEADER, "txn_id,item,warehouse,lot,qty_delta,uom,reason_code,posted_at,ref")
+        self.assertEqual(sc.UOM_HEADER, "item,uom,base_per_uom")
 
 
 class CheckerTests(unittest.TestCase):
@@ -137,6 +145,19 @@ class CheckerTests(unittest.TestCase):
         self.assertTrue(sc.check_findings(good)[0])
         good["findings"].append({"rule_id": "REC004", "severity": "medium"})
         self.assertFalse(sc.check_findings(good)[0])
+
+    def test_findings_other_field_names(self):
+        data = [{"Rule": "REC001", "Severity": "HIGH"},
+                {"code": "REC003", "classification": "unexplained", "level": "high"}]
+        self.assertTrue(sc.check_findings(data)[0])
+        data[1]["classification"] = "EXPLAINED"
+        self.assertFalse(sc.check_findings(data)[0])
+
+    def test_overdue_parse(self):
+        text = "ID       STATUS   DUE\nNC-0001  OVERDUE  2026-04-01\nNC-0002  OVERDUE  x\nNC-0003  ok  x\n"
+        self.assertEqual(sc.overdue_nc(text), ["NC-0001", "NC-0002"])
+        js = json.dumps({"items": [{"id": "NC-0001", "state": "OVERDUE"}, {"id": "NC-0002", "state": "DUE"}]})
+        self.assertEqual(sc.overdue_nc(js), ["NC-0001"])
 
 
 class ReceiverTests(unittest.TestCase):

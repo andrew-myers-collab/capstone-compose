@@ -16,8 +16,11 @@ from capstone.receiver import BAD_SKU, FLAKY_KEYS, find_event
 # Tool commands and file formats. These follow the spec; confirm them against
 # the README of each tool in vendor/ (the README wins over this file).
 STOCK_HEADER = "sku,warehouse,lot,qty,uom,as_of"
-ADJ_HEADER = "sku,warehouse,lot,qty,reason,ref"
-UOM_HEADER = "sku,uom,factor"
+ERP_STOCK_HEADER = "item,warehouse,lot,qty,uom,as_of"
+WMS_ADJ_HEADER = "adj_id,sku,warehouse,lot,qty_delta,uom,reason,posted_at,ref"
+ERP_ADJ_HEADER = "txn_id,item,warehouse,lot,qty_delta,uom,reason_code,posted_at,ref"
+UOM_HEADER = "item,uom,base_per_uom"
+QET = ["node", "bin/qet.js"]
 WMS_AS_OF = "2026-03-02T06:00:00Z"
 ERP_AS_OF = "2026-03-02T15:00:00Z"
 EDI_RULES = ("SEG002", "QTY001", "QTY002", "ENV005")
@@ -66,6 +69,11 @@ def plant_erp_defects(rows):
     rows[short]["qty"] -= 7
     del rows[drop]
     return rows
+
+
+def to_erp_rows(rows):
+    """Rename sku to item: the ERP stock file uses the item column."""
+    return [{("item" if k == "sku" else k): v for k, v in r.items()} for r in rows]
 
 
 def _as_list(data, names):
@@ -123,12 +131,18 @@ def check_exactly_once(lines, keys):
 
 def check_findings(data):
     """One REC001, one UNEXPLAINED REC003, no other high or medium finding."""
-    items = _as_list(data, ("findings", "items")) or []
-    rule = lambda f: f.get("rule_id") or f.get("rule") or f.get("code")
+    items = [f for f in (_as_list(data, ("findings", "items", "results")) or []) if isinstance(f, dict)]
+    lower = lambda f: {str(k).lower(): v for k, v in f.items()}
+    rule = lambda f: next((lower(f)[k] for k in ("rule_id", "rule", "code", "ruleid", "id")
+                           if k in lower(f)), None)
+    status = lambda f: str(next((lower(f)[k] for k in ("status", "classification", "state")
+                                 if k in lower(f)), "")).upper()
+    severity = lambda f: str(next((lower(f)[k] for k in ("severity", "level", "priority")
+                                   if k in lower(f)), "")).lower()
     rec001 = [f for f in items if rule(f) == "REC001"]
-    rec003 = [f for f in items if rule(f) == "REC003" and str(f.get("status", "")).upper() == "UNEXPLAINED"]
+    rec003 = [f for f in items if rule(f) == "REC003" and status(f) == "UNEXPLAINED"]
     others = [f for f in items if f not in rec001 and f not in rec003
-              and str(f.get("severity", "")).lower() in ("high", "medium")]
+              and severity(f) in ("high", "medium")]
     ok = len(rec001) == 1 and len(rec003) == 1 and not others
     return ok, "REC001=%d REC003_UNEXPLAINED=%d other_high_medium=%d" % (len(rec001), len(rec003), len(others))
 
@@ -294,69 +308,113 @@ def s7_reconcile(ctx):
             seen.add(line["key"])
             erp_events.append(line.get("body"))
     wms = stock_from_events(good, WMS_AS_OF)
-    erp = plant_erp_defects(stock_from_events(erp_events, ERP_AS_OF))
+    erp = to_erp_rows(plant_erp_defects(stock_from_events(erp_events, ERP_AS_OF)))
     paths = {n: os.path.join(work, n) for n in
-             ("wms_stock.csv", "erp_stock.csv", "wms_adjustments.csv", "erp_adjustments.csv", "uom.csv")}
+             ("wms_stock.csv", "erp_stock.csv", "wms_adj.csv", "erp_adj.csv", "uom_factors.csv")}
     write_csv(paths["wms_stock.csv"], STOCK_HEADER, wms)
-    write_csv(paths["erp_stock.csv"], STOCK_HEADER, erp)
-    write_csv(paths["wms_adjustments.csv"], ADJ_HEADER, [])
-    write_csv(paths["erp_adjustments.csv"], ADJ_HEADER, [])
+    write_csv(paths["erp_stock.csv"], ERP_STOCK_HEADER, erp)
+    write_csv(paths["wms_adj.csv"], WMS_ADJ_HEADER, [])
+    write_csv(paths["erp_adj.csv"], ERP_ADJ_HEADER, [])
     skus = sorted({r["sku"] for r in wms})
-    write_csv(paths["uom.csv"], UOM_HEADER, [{"sku": s, "uom": "EA", "factor": 1} for s in skus])
+    write_csv(paths["uom_factors.csv"], UOM_HEADER, [{"item": s, "uom": "EA", "base_per_uom": 1} for s in skus])
     env = {"PYTHONPATH": os.pathsep.join([repo, os.path.join(repo, "src")])}
     rc, out, err = run([sys.executable, "-m", "inventory_reconciler", "reconcile",
-                        "--wms", paths["wms_stock.csv"], "--erp", paths["erp_stock.csv"],
-                        "--wms-adjustments", paths["wms_adjustments.csv"],
-                        "--erp-adjustments", paths["erp_adjustments.csv"],
-                        "--uom", paths["uom.csv"], "--out", work], repo, env)
+                        "--wms-stock", paths["wms_stock.csv"], "--erp-stock", paths["erp_stock.csv"],
+                        "--wms-adj", paths["wms_adj.csv"], "--erp-adj", paths["erp_adj.csv"],
+                        "--uom", paths["uom_factors.csv"], "--out", work], repo, env)
+    raw = ""
     try:
         with open(os.path.join(work, "findings.json"), encoding="utf-8") as f:
-            ok, detail = check_findings(json.load(f))
+            raw = f.read()
+        ok, detail = check_findings(json.loads(raw))
     except (OSError, ValueError) as e:
-        ok, detail = False, "no findings.json: %s %s" % (e, err.strip()[:200])
-    return ok and rc == 1, "rc=%d %s" % (rc, detail)
+        ok, detail = False, "no findings.json: %s" % e
+    ok = ok and rc == 1
+    if not ok:  # show the raw tool output in the CI log
+        detail += " | stdout=%s | stderr=%s | findings.json=%s" % (
+            out.strip()[:400], err.strip()[:400], raw.strip()[:1500])
+    return ok, "rc=%d %s" % (rc, detail)
 
 
 def qet(ctx, *args):
     repo = os.path.join(ctx.vendor, "quality-event-tracker")
     store = os.path.join(ctx.out, "qet-store.json")
-    return run(["node", "qet", *args, "--store", store], repo)
+    return run(QET + list(args) + ["--store", store], repo)
+
+
+def nc_ids(text):
+    """Unique NC ids in the text, in first-seen order."""
+    return list(dict.fromkeys(re.findall(r"\bNC-\d+\b", text)))
+
+
+def overdue_nc(text):
+    """NC ids on lines that say OVERDUE (text) or in records marked OVERDUE (JSON)."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if data is not None:
+        ids = []
+        def walk(o):
+            if isinstance(o, dict):
+                if any(str(v).upper() == "OVERDUE" for v in o.values()):
+                    ids.extend(nc_ids(" ".join(str(v) for v in o.values() if isinstance(v, str))))
+                for v in o.values():
+                    walk(v)
+            elif isinstance(o, list):
+                for v in o:
+                    walk(v)
+        walk(data)
+        return list(dict.fromkeys(ids))
+    return nc_ids("\n".join(l for l in text.splitlines() if "OVERDUE" in l.upper()))
 
 
 def s8_quality(ctx):
     store = os.path.join(ctx.out, "qet-store.json")
     if os.path.exists(store):
         os.remove(store)
+    log = []
+    rc, out, err = qet(ctx, "init")  # some versions need init; a failure here is only noted
+    log.append("init rc=%d %s" % (rc, (out + err).strip()[:200]))
     titles = ["EDI 945 rejected: " + os.path.basename(ctx.notes.get("edi_bad", "945_bad.edi")),
               "Dead letter event CAP-0020 (DEMO-BAD-SKU)",
               "Unexplained stock drift of 7 units"]
     ids, errors = [], []
     for title in titles:
         rc, out, err = qet(ctx, "new", "NC", "--title", title, "--owner", "Ops Lead", "--today", "2026-03-02")
-        m = re.search(r"\bNC-\d+\b", out)
-        if rc != 0 or not m:
-            errors.append("new rc=%d %s" % (rc, (out + err).strip()[:120]))
+        found = nc_ids(out + err)
+        log.append("new rc=%d %s" % (rc, (out + err).strip()[:200]))
+        if rc != 0 or not found:
+            errors.append("new failed")
             continue
-        ids.append(m.group(0))
-        rc, out, err = qet(ctx, "move", m.group(0), "REVIEW", "--today", "2026-03-02")
+        ids.append(found[0])
+        rc, out, err = qet(ctx, "move", found[0], "REVIEW", "--note", "capstone scenario", "--today", "2026-03-02")
+        log.append("move %s rc=%d %s" % (found[0], rc, (out + err).strip()[:200]))
         if rc != 0:
-            errors.append("move %s rc=%d %s" % (m.group(0), rc, (out + err).strip()[:120]))
-    rc, out, err = qet(ctx, "check", "--today", "2026-03-02")
+            errors.append("move %s failed" % found[0])
+    c_rc, out, err = qet(ctx, "check", "--today", "2026-03-02")
+    log.append("check rc=%d %s" % (c_rc, (out + err).strip()[:400]))
     try:
         with open(store, encoding="utf-8") as f:
-            data = json.load(f)
-        recs = _as_list(data, ("records", "items", "events")) or []
-        nc = [r for r in recs if r.get("type") == "NC" or str(r.get("id", "")).startswith("NC")]
-    except (OSError, ValueError):
+            nc = nc_ids(f.read())
+    except OSError:
         nc = []
-    ok = len(nc) == 3 and rc == 0 and not errors
-    return ok, "nc=%d ids=%s check rc=%d %s" % (len(nc), ids, rc, "; ".join(errors))
+    ok = len(nc) == 3 and c_rc == 0 and not errors
+    detail = "nc=%d ids=%s check rc=%d" % (len(nc), ids, c_rc)
+    if not ok:
+        detail += " | " + " | ".join(log)
+    return ok, detail
 
 
 def s9_overdue(ctx):
     rc, out, err = qet(ctx, "overdue", "--today", "2026-05-01")
-    lines = [l for l in out.splitlines() if "OVERDUE" in l and "NC" in l]
-    return rc == 1 and len(lines) == 3, "rc=%d overdue_nc=%d" % (rc, len(lines))
+    ids = overdue_nc(out)
+    ok = rc == 1 and len(ids) == 3
+    detail = "rc=%d overdue_nc=%s" % (rc, ids)
+    if not ok:
+        detail += " | stdout=%s | stderr=%s" % (out.strip()[:1500], err.strip()[:400])
+    return ok, detail
+
 
 
 STEPS = [
