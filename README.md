@@ -78,3 +78,7 @@ python -m unittest discover -s tests -t .
 - No real database, broker, or TLS.
 
 All data is synthetic.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
